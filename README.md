@@ -12,8 +12,8 @@ This is part of the output from the [sample tracker](examples/), which has error
 >
 > | Severity | Row | Check | Reported | Expected | $ impact | Fix |
 > | --- | --- | --- | --- | --- | --- | --- |
-> | High | Row 4: TikTok_InFeed | Pacing (monthly plan) | 132% | 100% | $19,418.18 | Cut daily spend from $1,070.59 to $655.56 for the last 36 days. |
-> | High | Row 4: TikTok_InFeed | CTR | 9.00% | 0.90% | | Off by 10x. Looks like a decimal or percent slip. |
+> | High | Row 4: HPC_Winter_TikTok_InFeed | Pacing (monthly plan) | 132% | 100% | $19,418.18 | Cut daily spend from $1,070.59 to $655.56 for the last 36 days. |
+> | High | Row 4: HPC_Winter_TikTok_InFeed | CTR | 9.00% | 0.90% | | Off by 10x. Looks like a decimal or percent slip. |
 > | High | Row 8: Total | Blended CPM | $6.60 | $6.74 | | This averages the row rates. Divide the totals instead. |
 
 ## What it checks

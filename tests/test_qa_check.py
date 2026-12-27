@@ -280,6 +280,184 @@ class RealExports(unittest.TestCase):
         self.assertTrue(any("hidden rows" in n for n in res["notes"]))
 
 
+class V11EdgeCases(unittest.TestCase):
+    """Bugs and polish items from the v1.1 review."""
+
+    def test_net_cost_pacing_fallback(self):
+        csv = "Campaign,Start Date,End Date,Net Cost,Spend\nA,2026-04-01,2026-04-30,300000,100000\n"
+        res = run(csv, "--as-of", "2026-04-10")
+        self.assertEqual(len(res["pacing"]), 1)
+        self.assertAlmostEqual(res["pacing"][0]["index"], 1.0)
+        self.assertFalse(any("budget" in s.lower() and "pacing" in s.lower() for s in res["not_checked"]))
+
+    def test_gross_cost_pacing_fallback_when_net_absent(self):
+        csv = "Campaign,Start Date,End Date,Gross Cost,Spend\nA,2026-04-01,2026-04-30,300000,100000\n"
+        res = run(csv, "--as-of", "2026-04-10")
+        self.assertEqual(len(res["pacing"]), 1)
+        self.assertAlmostEqual(res["pacing"][0]["index"], 1.0)
+
+    def test_zero_budget_with_spend_is_flagged(self):
+        csv = "Campaign,Start Date,End Date,Budget,Spend\nA,2026-04-01,2026-04-30,0,5000\n"
+        res = run(csv, "--as-of", "2026-04-10")
+        hits = found(res, "budget") + found(res, "Pacing")
+        self.assertTrue(hits, res["findings"])
+        self.assertTrue(any("0" in (f["reported"] + f["expected"] + f["fix"]) for f in hits))
+
+    def test_skipped_pacing_missing_budget_listed(self):
+        csv = "Campaign,Start Date,End Date,Spend,Impressions\nA,2026-04-01,2026-04-30,100,10000\n"
+        res = run(csv, "--as-of", "2026-04-10")
+        self.assertEqual(res["pacing"], [])
+        self.assertTrue(any("pacing" in s.lower() and "budget" in s.lower() for s in res["not_checked"]),
+                        res["not_checked"])
+
+    def test_skipped_pacing_missing_dates_listed(self):
+        csv = "Campaign,Budget,Spend,Impressions\nA,1000,100,10000\n"
+        res = run(csv)
+        self.assertTrue(any("pacing" in s.lower() and "date" in s.lower() for s in res["not_checked"]),
+                        res["not_checked"])
+
+    def test_skipped_pacing_missing_as_of_listed(self):
+        csv = "Campaign,Start Date,End Date,Budget,Spend\nA,2026-04-01,2026-04-30,3000,1000\n"
+        res = run(csv)
+        self.assertEqual(res["pacing"], [])
+        self.assertTrue(any("as-of" in s.lower() or "as of" in s.lower() for s in res["not_checked"]),
+                        res["not_checked"])
+
+    def test_tech_fee_pct_without_gross(self):
+        bad = "Placement,Net,Tech Fee %,Tech Fees\nA,100000,10%,5000\n"
+        good = "Placement,Net,Tech Fee %,Tech Fees\nA,100000,10%,10000\n"
+        self.assertTrue(found(run(bad), "Fee") or found(run(bad), "fee"), run(bad)["findings"])
+        self.assertEqual(run(good)["findings"], [])
+
+    def test_stacked_fee_columns(self):
+        head = "Placement,Net,Ad Serving Fee,Verification Fee,Tech Fee,DSP Fee,Data Fee,Total Cost\n"
+        good = head + "A,100000,1000,500,2000,1500,1000,106000\n"
+        bad = head + "A,100000,1000,500,2000,1500,1000,100000\n"
+        self.assertEqual(run(good)["findings"], [])
+        self.assertTrue(found(run(bad), "Media + fees"), run(bad)["findings"])
+
+    def test_zero_denominator_reported_rate(self):
+        csv = "Campaign,Spend,Impressions,CPM\nA,100,0,10\n"
+        res = run(csv)
+        hits = found(res, "CPM") + found(res, "zero") + found(res, "denominator")
+        self.assertTrue(hits, res["findings"])
+
+    def test_nan_and_inf_cells_are_flagged(self):
+        for token in ("NaN", "nan", "inf", "-inf", "Infinity"):
+            csv = f"Campaign,Spend,Impressions,CPM\nA,{token},10000,10\n"
+            res = run(csv)
+            blob = " ".join(f["check"] + f["reported"] + f["fix"] for f in res["findings"]).lower()
+            notes = " ".join(res["not_checked"]).lower()
+            self.assertTrue("nan" in blob or "inf" in blob or "unreadable" in blob or
+                            "nan" in notes or "inf" in notes, (token, res["findings"], res["not_checked"]))
+
+    @unittest.skipUnless(openpyxl, "openpyxl not installed")
+    def test_excel_nan_and_inf_cells_are_flagged(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Campaign", "Spend", "Impressions", "CPM"])
+        # openpyxl drops IEEE NaN/inf on save, so store the same tokens as text.
+        ws.append(["A", "NaN", 10000, 10])
+        ws.append(["B", "inf", 10000, 10])
+        ws.append(["C", "-inf", 10000, 10])
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "nan.xlsx")
+            wb.save(p)
+            _, payload = run_file(p)
+        findings = payload["results"][0]["findings"]
+        blob = " ".join(f["check"] + f["reported"] + f["fix"] for f in findings).lower()
+        self.assertTrue("nan" in blob or "inf" in blob or "unreadable" in blob, findings)
+
+    def test_exact_five_percent_pacing_is_not_medium(self):
+        csv = "Campaign,Start Date,End Date,Budget,Spend\nA,2026-04-01,2026-04-30,3000,1050\n"
+        res = run(csv, "--as-of", "2026-04-10")
+        self.assertAlmostEqual(res["pacing"][0]["index"], 1.05)
+        self.assertFalse(found(res, "Pacing"), res["findings"])
+
+    def test_exact_ten_percent_pacing_is_medium_not_high(self):
+        csv = "Campaign,Start Date,End Date,Budget,Spend\nA,2026-04-01,2026-04-30,3000,1100\n"
+        res = run(csv, "--as-of", "2026-04-10")
+        self.assertAlmostEqual(res["pacing"][0]["index"], 1.10)
+        hits = found(res, "Pacing")
+        self.assertTrue(hits, res["findings"])
+        self.assertEqual(hits[0]["severity"], "Medium")
+
+    def test_float_sensitive_five_percent_bound(self):
+        # 10/31 of 10000, then 5% over: abs(index-1) is 0.050000000000000044 without epsilon.
+        spend = 10000 * (10 / 31) * 1.05
+        csv = f"Campaign,Start Date,End Date,Budget,Spend\nA,2026-01-01,2026-01-31,10000,{spend}\n"
+        res = run(csv, "--as-of", "2026-01-10")
+        self.assertFalse(found(res, "Pacing"), res["findings"])
+
+    def test_malformed_xlsx_prints_clean_error(self):
+        with tempfile.NamedTemporaryFile("wb", suffix=".xlsx", delete=False) as f:
+            f.write(b"this is not a zip")
+            path = f.name
+        try:
+            err = io.StringIO()
+            out = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:
+                    qa_check.main([path])
+            self.assertNotEqual(cm.exception.code, 0)
+            msg = str(cm.exception.code) + err.getvalue() + out.getvalue()
+            # sys.exit("message") stores the message in code
+            text = str(cm.exception)
+            self.assertNotIn("Traceback", text)
+            self.assertNotIn("BadZipFile", text)
+            self.assertTrue(any(w in text.lower() for w in ("excel", "xlsx", "workbook", "damaged", "corrupt", "can't", "cannot")),
+                            text)
+        finally:
+            os.unlink(path)
+
+    def test_malformed_csv_unclosed_quote_is_warned(self):
+        csv = 'Campaign,Spend,Impressions,CPM\nA,100,10000,10\nB,"200,20000,10\n'
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8", newline="") as f:
+            f.write(csv)
+            path = f.name
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = qa_check.main([path])
+            report = out.getvalue()
+            self.assertNotIn("**Clean**", report)
+            self.assertTrue(any(w in report.lower() for w in ("malformed", "unclosed", "quote", "truncat", "csv")),
+                            report)
+            self.assertIn(code, (0, 1, 2))
+        finally:
+            os.unlink(path)
+
+    def test_roi_eight_without_percent_uses_revenue_cost(self):
+        # True ROI is 8%. Bare 8 must not be scaled to 800%.
+        ok = "Campaign,Spend,Revenue,ROI\nA,100,108,8\n"
+        self.assertEqual(found(run(ok), "ROI"), [], run(ok)["findings"])
+        # True ROI is 800%. Bare 8 can still match 800% when the math says so.
+        as_ratio = "Campaign,Spend,Revenue,ROI\nA,100,900,8\n"
+        self.assertEqual(found(run(as_ratio), "ROI"), [], run(as_ratio)["findings"])
+        # Wrong either way should still flag.
+        bad = "Campaign,Spend,Revenue,ROI\nA,100,108,50\n"
+        self.assertTrue(found(run(bad), "ROI"), run(bad)["findings"])
+
+    def test_uppercase_utm_parameter_names(self):
+        good = "https://x.example/p?utm_source=facebook&utm_medium=paid_social&utm_campaign=q1"
+        bad = "https://x.example/p?UTM_SOURCE=facebook&utm_medium=paid_social&utm_campaign=q1"
+        csv = f'Placement,Platform,Budget,URL\nA,Meta,1,{good}\nB,Meta,1,{bad}\n'
+        checks = [f["check"] + " " + f["fix"] for f in run(csv)["findings"]]
+        blob = " ".join(checks).lower()
+        self.assertTrue("utm" in blob and ("upper" in blob or "casing" in blob or "case" in blob or "utm_source" in blob),
+                        checks)
+
+    def test_non_http_url_warning(self):
+        good = "https://x.example/p?utm_source=facebook&utm_medium=paid_social&utm_campaign=q1"
+        csv = f'Placement,Platform,Budget,URL\nA,Meta,1,{good}\nB,Meta,1,javascript:alert(1)\n'
+        findings = run(csv)["findings"]
+        blob = " ".join(f["check"] + " " + f["fix"] for f in findings).lower()
+        self.assertTrue("javascript" in blob or "non-http" in blob or "not an http" in blob or "http(s)" in blob,
+                        findings)
+        self.assertFalse(any("add https://" in f["fix"].lower() and "javascript" in f["reported"].lower()
+                             for f in findings), findings)
+
+
 class Samples(unittest.TestCase):
     """The examples folder is the demo, so the documented output must stay true."""
 

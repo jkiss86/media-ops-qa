@@ -6,6 +6,8 @@ Use this when you can't run `scripts/qa_check.py`, or to explain a flag.
 
 Pass a number if it is within 0.5% of the true value, or if the gap is no more than half of the last decimal shown in that column. A CPV of $0.029 can show as $0.03. It can't show as $0.02.
 
+Totals use a $1 tolerance on money columns and a 1-impression (or 1-click, 1-conversion) tolerance on counts. A total that is off by $1 or 1 impression still passes.
+
 ## Cost and rates
 
 | Metric | Formula |
@@ -41,14 +43,16 @@ Pass a number if it is within 0.5% of the true value, or if the gap is no more t
 
 ## Pacing
 
-You need budget, spend, flight dates and the last day of spend in the data.
+You need budget, spend, flight dates and the last day of spend in the data. If there is no Budget column, use Net Cost. If Net Cost is also missing, use Gross Cost. If pacing cannot run, say so under Not checked. Do not report Clean as if pacing had been checked.
 
 - Flight days = end - start + 1
 - Days elapsed = as-of date - start + 1
 - Expected spend, in order of preference: a planned-to-date figure, the monthly plan, or an even daily budget. Say which one you used.
 - Index = spend / expected spend
+- Flag pacing only when the index is strictly outside 5% of plan. High only when it is more than 10% off. Exact ±5% is in tolerance. Exact ±10% is Medium, not High.
 - Projected spend = budget x index
 - Needed per day = (budget - spend) / days left
+- Spend against a $0 budget is an error, not a skip.
 
 ## Impossible or suspect
 
@@ -61,5 +65,7 @@ You need budget, spend, flight dates and the last day of spend in the data.
 - One `?`, then `&` between parameters. No spaces. UTMs go before any `#`.
 - `utm_source`, `utm_medium` and `utm_campaign` on every row if any row has them.
 - Same casing everywhere. GA4 treats `Facebook` and `facebook` as different sources.
+- Parameter names are case-sensitive too. `UTM_SOURCE` is not `utm_source`.
+- Landing pages should be `http://` or `https://`. A `javascript:` URL is not a missing `https://` prefix.
 - The source should match the platform in the row.
 - Platform macros are fine.

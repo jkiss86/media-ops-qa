@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.1
+
+**Fixed**
+- Pacing falls back to Net Cost, then Gross Cost, when Budget is absent.
+- Spend against a $0 budget is flagged instead of skipped.
+- Skipped pacing is always listed under Not checked.
+- Tech Fee % is checked against fee dollars even when Gross is absent.
+- Stacked fee columns (ad serving, verification, tech, DSP, data) are added before media + fees.
+- A reported rate with a zero denominator is flagged.
+- NaN and inf cells are flagged instead of treated as blank.
+- Exact ±5% pacing stays in tolerance, and exact ±10% is Medium, not High.
+- Damaged Excel files print a clean error. Malformed CSV quotes and short rows are flagged.
+- Bare ROI values use revenue and cost math instead of treating 8 as 800%.
+- Uppercase UTM parameter names and non-http URLs are flagged clearly.
+
 ## 1.1.0
 
 **Fixed**
