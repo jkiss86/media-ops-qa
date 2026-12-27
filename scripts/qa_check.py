@@ -18,14 +18,22 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import re
 import statistics
 import sys
+import zipfile
 from collections import Counter, defaultdict
 from urllib.parse import urlsplit
 
 REL_TOL = 0.005  # 0.5%
+PACE_EPS = 1e-9  # keep exact 5% / 10% pacing bounds from flipping on float noise
 SEV_ORDER = {"High": 0, "Medium": 1, "Low": 2}
+NONFINITE_RE = re.compile(r"^[+-]?(?:nan|inf(?:inity)?)$", re.I)
+FEE_COL_RE = re.compile(
+    r"^(?:(?:ad serving|verification|tech|dsp|data|agency|platform|total) )?fees?$"
+    r"|^(?:ad serving|verification|tech|dsp|data) fees?$"
+)
 
 # ---------------------------------------------------------------- columns
 
@@ -76,7 +84,9 @@ ALIASES = {
     "commission": "commission|commission %|agency commission|agency commission %|commission rate",
     "markup": "markup|markup %|mark up|mark up %",
     "fee_pct": "fee %|agency fee %|tech fee %|fee rate",
-    "fees": "fees|fee|agency fee|agency fees|tech fee|tech fees|total fees|ad serving fees|fee $",
+    "fees": "fees|fee|agency fee|agency fees|tech fee|tech fees|total fees|total fee|"
+            "ad serving fee|ad serving fees|verification fee|verification fees|dsp fee|dsp fees|"
+            "data fee|data fees|fee $",
     "total_cost": "total cost|total investment|all in cost|total with fees|client cost|total billed",
     "cogs": "cogs|cost of goods|cost of goods sold",
     "gross_margin": "gross margin|gross margin %|margin %",
@@ -140,8 +150,35 @@ class Num(float):
     symbol = ""
 
 
+def nonfinite_token(raw):
+    """Return a display label for NaN/inf cells, else None."""
+    if isinstance(raw, float) and (math.isnan(raw) or math.isinf(raw)):
+        if math.isnan(raw):
+            return "NaN"
+        return "inf" if raw > 0 else "-inf"
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if NONFINITE_RE.fullmatch(s):
+        low = s.lower().lstrip("+")
+        if "nan" in low:
+            return "NaN"
+        return "-inf" if low.startswith("-") else "inf"
+    t = re.sub(r"[$\u20ac\u00a3\u00a5%(),\s]|USD|EUR|GBP|CAD|AUD", "", s)
+    if re.fullmatch(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?", t):
+        try:
+            v = float(t)
+        except ValueError:
+            return None
+        if math.isinf(v):
+            return "-inf" if v < 0 else "inf"
+    return None
+
+
 def parse_num(raw, excel_pct=False):
     if raw is None or isinstance(raw, bool):
+        return None
+    if nonfinite_token(raw):
         return None
     if isinstance(raw, (int, float)):
         n = Num(raw * 100 if excel_pct else raw)
@@ -167,6 +204,8 @@ def parse_num(raw, excel_pct=False):
     if not re.fullmatch(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?", t):
         return None
     v = float(t) * mult
+    if not math.isfinite(v):
+        return None
     n = Num(-v if neg else v)
     n.pct = pct
     n.decimals = len(t.split(".")[1]) if "." in t and "e" not in t.lower() else 0
@@ -235,6 +274,7 @@ def read_text(path):
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
             text = data.decode("cp1252", "replace")
+    warnings = []
     lines = [ln for ln in text.splitlines()]
     pipes = [(i + 1, ln) for i, ln in enumerate(lines) if ln.strip().startswith("|")]
     if len(pipes) >= 2:
@@ -243,11 +283,17 @@ def read_text(path):
             cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", ln.strip().strip("|"))]
             if not all(re.fullmatch(r":?-+:?", c) for c in cells if c):
                 rows.append((i, cells))
-        return rows
+        return rows, warnings
     sample = "\n".join(lines[:20])
     delim = max(["\t", ",", ";"], key=sample.count)
-    reader = csv.reader(io.StringIO(text), delimiter=delim)
-    return [(reader.line_num, r) for r in reader]
+    try:
+        reader = csv.reader(io.StringIO(text), delimiter=delim, strict=True)
+        rows = [(reader.line_num, r) for r in reader]
+    except csv.Error as e:
+        warnings.append(f"Malformed CSV ({e}). Check for an unclosed quote or a truncated row.")
+        reader = csv.reader(io.StringIO(text), delimiter=delim, strict=False)
+        rows = [(reader.line_num, r) for r in reader]
+    return rows, warnings
 
 
 def read_excel(path, sheet, notes):
@@ -294,12 +340,13 @@ def read_excel(path, sheet, notes):
 # ---------------------------------------------------------------- audit
 
 class Audit:
-    def __init__(self, args, sheet=""):
+    def __init__(self, args, sheet="", file_warnings=None):
         self.a, self.sheet = args, sheet
         self.findings, self.pacing = [], []
         self.checks = Counter()
         self.skipped, self.assumptions = [], []
         self.rounded = 0
+        self.file_warnings = file_warnings or []
 
     def add(self, sev, row, check, reported, expected, fix, impact=None):
         self.findings.append(dict(severity=sev, row=row, check=check, reported=str(reported),
@@ -333,24 +380,47 @@ class Audit:
             return False
         headers = raw[best][1]
         self.cols, self.months, dupes, unknown = {}, {}, [], []
+        self.fee_cols, total_fee_col = [], None
         for i, h in enumerate(headers):
             f = field_of(h)
+            n = norm_header(h)
+            is_fee_col = bool(FEE_COL_RE.fullmatch(n)) and not n.endswith("%") and "fee %" not in n
+            if is_fee_col:
+                self.fee_cols.append(i)
+                if n in {"fee", "fees", "total fee", "total fees"}:
+                    total_fee_col = i
             if f and f in self.cols:
-                dupes.append(f"'{h}' (kept '{headers[self.cols[f]]}')")
+                if not (f == "fees" and is_fee_col):
+                    dupes.append(f"'{h}' (kept '{headers[self.cols[f]]}')")
             elif f:
                 self.cols[f] = i
             elif month_header(h):
                 self.months[i] = month_header(h)
-            elif str(h or "").strip():
+            elif str(h or "").strip() and not is_fee_col:
                 unknown.append(str(h))
+        if total_fee_col is not None:
+            self.cols["fees"] = total_fee_col
+            self.fee_cols = [total_fee_col]
+        elif self.fee_cols and "fees" not in self.cols:
+            self.cols["fees"] = self.fee_cols[0]
         self.headers = {f: str(headers[i]).strip() for f, i in self.cols.items()}
+        if len(self.fee_cols) > 1:
+            names = [str(headers[i]).strip() for i in self.fee_cols]
+            self.assumptions.append("Fee columns added together: " + ", ".join(names) + ".")
         if dupes:
             self.assumptions.append("Two columns mean the same thing, so one was ignored: " + ", ".join(dupes) + ".")
         if unknown:
             self.assumptions.append("Columns not used: " + ", ".join(unknown[:12]) + ".")
 
-        body = [(n, list(c) + [None] * (len(headers) - len(c))) for n, c in raw[best + 1:]
-                if any(str(x or "").strip() for x in c)]
+        body = []
+        for n, c in raw[best + 1:]:
+            if not any(str(x or "").strip() for x in c):
+                continue
+            if len(c) < len(headers):
+                self.add("High", f"Row {n}", "Malformed CSV row", f"{len(c)} columns",
+                         f"{len(headers)} columns",
+                         "This row is shorter than the header. Check for a truncated line or an unclosed quote.")
+            body.append((n, list(c) + [None] * (len(headers) - len(c))))
         order = self.a.date_order
         dates = [str(c[self.cols[f]] or "") for _, c in body for f in DATE_FIELDS & set(self.cols)]
         numeric = [re.fullmatch(r"(\d{1,2})[/.\-](\d{1,2})[/.\-]\d{2,4}", d.strip()) for d in dates]
@@ -370,6 +440,11 @@ class Audit:
                     self.add("High", f"Row {n}", "Broken formula", v.strip(), "A number",
                              f"Fix the formula in '{headers[i]}'.")
                     v = None
+                bad_num = nonfinite_token(v)
+                if bad_num and f not in TEXT_FIELDS:
+                    self.add("High", f"Row {n}", "Unreadable number", bad_num, "A finite number",
+                             f"'{headers[i]}' is {bad_num}, which can't be checked. Replace it with a real value.")
+                    v = None
                 if f in TEXT_FIELDS:
                     r[f] = str(v).strip() if v is not None else ""
                 elif f in DATE_FIELDS:
@@ -379,8 +454,31 @@ class Audit:
                 else:
                     r[f] = parse_num(v, pct)
                     r["_f_" + f] = is_formula
+            if self.fee_cols:
+                fee_vals = []
+                mapped_idx = set(self.cols.values())
+                for i in self.fee_cols:
+                    bad_num = nonfinite_token(c[i])
+                    if bad_num:
+                        if i not in mapped_idx:
+                            self.add("High", f"Row {n}", "Unreadable number", bad_num, "A finite number",
+                                     f"'{headers[i]}' is {bad_num}, which can't be checked. Replace it with a real value.")
+                        continue
+                    parsed = parse_num(c[i], False)
+                    if parsed is not None:
+                        fee_vals.append(parsed)
+                if fee_vals:
+                    total_fees = Num(sum(fee_vals))
+                    total_fees.decimals = max(v.decimals for v in fee_vals)
+                    r["fees"] = total_fees
             for i, ym in self.months.items():
-                r["_m"][ym] = parse_num(c[i], False)
+                bad_num = nonfinite_token(c[i])
+                if bad_num:
+                    self.add("High", f"Row {n}", "Unreadable number", bad_num, "A finite number",
+                             f"'{headers[i]}' is {bad_num}, which can't be checked. Replace it with a real value.")
+                    r["_m"][ym] = None
+                else:
+                    r["_m"][ym] = parse_num(c[i], False)
             texts = [str(x).strip() for x in c if isinstance(x, str) and str(x).strip()]
             r["_total"] = bool(TOTAL_RE.search(r.get("name") or (texts[0] if texts else ""))) and not r.get("start")
             r["_label"] = (r.get("name") or r.get("channel") or (texts[0] if texts else "") or "").strip()
@@ -425,7 +523,19 @@ class Audit:
                     votes[abs(r[f] - t) > abs(r[f] * 100 - t)] += 1
                 as_fraction = votes[1] > votes[0]
             elif f == "roi":
-                as_fraction = max(abs(v) for v in vals) <= 10
+                votes = [0, 0]
+                for r in self.rows:
+                    if r.get(f) is None or r[f].pct:
+                        continue
+                    expected = self.roi_ratio(r)
+                    if expected is None:
+                        continue
+                    votes[abs(r[f] - expected) > abs(r[f] * 100 - expected)] += 1
+                if votes[0] or votes[1]:
+                    as_fraction = votes[1] > votes[0]
+                else:
+                    # Bare 8 is ambiguous: 8% or 800%. Only scale obvious fractions.
+                    as_fraction = max(abs(v) for v in vals) <= 1
             else:
                 as_fraction = max(abs(v) for v in vals) <= 1
             if as_fraction:
@@ -435,6 +545,19 @@ class Audit:
                         n = Num(v * 100)
                         n.decimals = max(0, v.decimals - 2)
                         r[f] = n
+
+    def roi_ratio(self, r):
+        """ROI in percent points, or None if revenue/cost context is missing."""
+        rev = r.get("revenue")
+        f, c = self.cost(r)
+        if rev is None or not c:
+            return None
+        media = r.get("spend") if r.get("spend") is not None else c
+        extra = (r.get("fees") or 0) + (r.get("cogs") or 0)
+        total = r["total_cost"] + (r.get("cogs") or 0) if r.get("total_cost") is not None else media + extra
+        if not total:
+            return None
+        return (rev - total) / total * 100
 
     # -------- comparison
     def close(self, field, reported, expected):
@@ -470,6 +593,9 @@ class Audit:
 
     # -------- run
     def run(self):
+        for w in self.file_warnings:
+            self.add("High", "File", "Malformed CSV", w, "Well-formed rows",
+                     "Fix the unclosed quote or truncated row, then rerun.")
         for r in self.lines:
             self.row_math(r)
             self.funnel(r)
@@ -521,11 +647,23 @@ class Audit:
         def div(a, b, k=1):
             return a / b * k if a is not None and b else None
 
+        def zero_rate(field, denom, what):
+            if r.get(field) is None or denom is None or denom != 0:
+                return
+            self.checks["math"] += 1
+            self.add("High", r["_id"], f"{label(field)} with zero {what}", show(field, r[field]),
+                     f"Can't divide by 0 {what}",
+                     f"{what.capitalize()} is 0, so a reported {label(field)} of {show(field, r[field])} can't be right.")
+
+        zero_rate("ctr", imps, "impressions")
+        zero_rate("ctr_all", imps, "impressions")
         self.compare(r, "ctr", div(r.get("clicks"), imps, 100), "clicks / impressions")
         self.compare(r, "ctr_all", div(r.get("clicks_all"), imps, 100), "clicks (all) / impressions")
+        zero_rate("cvr", r.get("clicks"), "clicks")
         self.compare(r, "cvr", div(r.get("conversions"), r.get("clicks"), 100), "conversions / clicks",
                      [("clicks (all)", div(r.get("conversions"), r.get("clicks_all"), 100)),
                       ("impressions", div(r.get("conversions"), imps, 100))])
+        zero_rate("vcr", r.get("views"), "views")
         self.compare(r, "vcr", div(r.get("completed_views"), r.get("views"), 100), "completed views / views",
                      [("impressions", div(r.get("completed_views"), imps, 100))])
         if kind in ("added value", "flat fee"):
@@ -543,17 +681,22 @@ class Audit:
             "cpv": (r.get("views"), 1, f"{label(cf).lower()} / views"),
             "cpcv": (r.get("completed_views"), 1, f"{label(cf).lower()} / completed views, not all views"),
         }
+        denom_name = {"cpm": "impressions", "cpc": "clicks", "cpc_all": "clicks (all)", "cpa": "conversions",
+                      "cpv": "views", "cpcv": "completed views"}
         for f, (vol, k, why) in rates.items():
+            zero_rate(f, vol, denom_name[f])
             alts = [(label(o).lower(), div(v, vol, k)) for o, v in others]
             if f == "cpc":
                 alts.append(("clicks (all)", div(c, r.get("clicks_all"))))
             self.compare(r, f, div(c, vol, k), why, alts)
         if r.get("rate") is not None and kind in rates:
             vol, k, why = rates[kind]
+            zero_rate("rate", vol, denom_name.get(kind, "volume"))
             self.compare(r, "rate", div(c, vol, k), f"{why} on a {kind.upper()} buy",
                          [(label(o).lower(), div(v, vol, k)) for o, v in others])
         if r.get("planned_cpm") is not None:
             b = r.get("budget") if r.get("budget") is not None else c
+            zero_rate("planned_cpm", r.get("planned_impressions"), "planned impressions")
             self.compare(r, "planned_cpm", div(b, r.get("planned_impressions"), 1000),
                          "budget / planned impressions x 1,000")
 
@@ -583,7 +726,12 @@ class Audit:
                  lambda v: "Confirm attribution",
                  "Normal if view-through or multiple conversions per click are counted. "
                  "Wrong if this is click-only.", "Low")
-        if g("frequency") is not None and g("reach"):
+        if g("frequency") is not None and g("reach") == 0:
+            self.checks["funnel"] += 1
+            self.add("High", r["_id"], "Frequency with zero reach", show("frequency", g("frequency")),
+                     "Can't divide by 0 reach",
+                     "Reach is 0, so a reported frequency can't be right.")
+        elif g("frequency") is not None and g("reach"):
             self.checks["funnel"] += 1
             if g("frequency") < 1:
                 self.add("High", r["_id"], "Frequency below 1", show("frequency", g("frequency")), "1.00 or higher",
@@ -619,6 +767,15 @@ class Audit:
                     self.add("High", r["_id"], "Fee math", money(gross),
                              f"{money(on_net)} (on net) or {money(on_gross)} (on gross)",
                              "The fee % doesn't get from net to gross either way.", gross - on_net)
+        p, fees = r.get("fee_pct"), r.get("fees")
+        fee_base = net if net is not None else r.get("spend") if r.get("spend") is not None else r.get("budget")
+        if p is not None and fees is not None and fee_base is not None and p < 100:
+            self.checks["fees"] += 1
+            exp = fee_base * (p / 100)
+            if not self.close("fees", fees, exp):
+                self.add("High", r["_id"], "Fee math", money(fees), money(exp),
+                         f"Fees should be {label('net') if net is not None else 'cost'} x {p:g}%.",
+                         fees - exp)
         if r.get("total_cost") is not None and r.get("fees") is not None:
             f, media = self.cost({k: r.get(k) for k in ("net", "spend", "budget", "gross")})
             if media is not None:
@@ -631,6 +788,21 @@ class Audit:
     def returns(self, r):
         rev = r.get("revenue")
         f, c = self.cost(r)
+        if rev is not None and c == 0 and r.get("roas") is not None:
+            self.checks["math"] += 1
+            self.add("High", r["_id"], "ROAS with zero cost", show("roas", r["roas"]),
+                     "Can't divide by $0.00",
+                     f"{label(f)} is $0.00, so a reported ROAS of {show('roas', r['roas'])} can't be right.")
+        if r.get("roi") is not None:
+            media = r.get("spend") if r.get("spend") is not None else c
+            extra = (r.get("fees") or 0) + (r.get("cogs") or 0)
+            total = (r["total_cost"] + (r.get("cogs") or 0) if r.get("total_cost") is not None
+                     else (media or 0) + extra)
+            if total == 0:
+                self.checks["math"] += 1
+                self.add("High", r["_id"], "ROI with zero cost", show("roi", r["roi"]),
+                         "Can't divide by $0.00",
+                         "Total cost is $0.00, so a reported ROI can't be right.")
         if rev is not None and c:
             self.compare(r, "roas", rev / c, f"revenue / {label(f).lower()}")
             roi = r.get("roi")
@@ -837,9 +1009,15 @@ class Audit:
             seen.setdefault(key, r["_n"])
 
     # -------- pacing
-    def expected_share(self, r, as_of):
+    def pacing_budget_field(self):
+        for f in ("budget", "net", "gross"):
+            if f in self.cols:
+                return f
+        return None
+
+    def expected_share(self, r, as_of, budget=None):
         """Share of budget that should be spent by as_of, and how that was worked out."""
-        s, e, b = r["start"], r["end"], r["budget"]
+        s, e, b = r["start"], r["end"], r["budget"] if budget is None else budget
         total = (e - s).days + 1
         elapsed = max(0, min((as_of - s).days + 1, total))
         if r.get("planned_to_date") is not None:
@@ -865,20 +1043,39 @@ class Audit:
         return elapsed / total, elapsed, total, "even daily"
 
     def pace(self):
-        if not {"budget", "spend", "start", "end"} <= set(self.cols):
+        budget_field = self.pacing_budget_field()
+        if "spend" not in self.cols:
             return
+        if not budget_field or not {"start", "end"} <= set(self.cols):
+            if budget_field and "spend" in self.cols and not {"start", "end"} <= set(self.cols):
+                self.skip("Pacing: needs flight start and end dates.")
+            elif not budget_field and {"start", "end"} <= set(self.cols):
+                self.skip("Pacing: needs a Budget column, or Net Cost / Gross Cost if Budget is absent.")
+            elif not budget_field:
+                self.skip("Pacing: needs a budget and flight start and end dates.")
+            return
+        if budget_field != "budget":
+            self.assumptions.append(
+                f"Pacing used {self.headers[budget_field]} as the budget because there is no Budget column.")
         th = self.a.threshold / 100
         missing = False
         for r in self.lines:
             as_of = self.a.as_of or r.get("as_of")
-            if r.get("spend") is None or not r.get("budget") or not r.get("start") or not r.get("end") \
+            budget = r.get(budget_field)
+            if r.get("spend") is None or budget is None or not r.get("start") or not r.get("end") \
                     or r["end"] < r["start"]:
+                continue
+            if budget == 0:
+                if r["spend"] > 0:
+                    self.checks["pacing"] += 1
+                    self.add("High", r["_id"], "Pacing", money(r["spend"]), "$0.00 budget",
+                             "Spend is above a $0 budget. Set the budget or stop the spend.", r["spend"])
                 continue
             if not as_of:
                 missing = True
                 continue
-            share, elapsed, total, basis = self.expected_share(r, as_of)
-            spend, budget = r["spend"], r["budget"]
+            share, elapsed, total, basis = self.expected_share(r, as_of, budget)
+            spend = r["spend"]
             self.checks["pacing"] += 1
             if elapsed == 0:
                 if spend > 0:
@@ -896,9 +1093,9 @@ class Audit:
             need = (budget - spend) / left if left else None
             self.pacing.append(dict(row=r["_id"], budget=budget, spend=spend, expected=share * budget,
                                     index=index, projected=projected, days_left=left, needed=need, basis=basis))
-            if abs(index - 1) <= th:
+            if abs(index - 1) <= th + PACE_EPS:
                 continue
-            sev = "High" if abs(index - 1) > 2 * th else "Medium"
+            sev = "High" if abs(index - 1) > 2 * th + PACE_EPS else "Medium"
             over = index > 1
             if not left:
                 fix = f"Flight is over. Finished {money(abs(budget - spend))} {'over' if over else 'under'} budget."
@@ -913,6 +1110,9 @@ class Audit:
             self.add(sev, r["_id"], f"Pacing ({basis})", f"{index:.0%}", "100%", fix, projected - budget)
         if missing:
             self.skip("Pacing: no as-of date. Give the last day of spend in the data (--as-of).")
+        elif not self.pacing and not any(f["check"].startswith("Pacing") or f["check"] == "Spend before launch"
+                                         for f in self.findings):
+            self.skip("Pacing: needs spend, a budget, and flight start and end dates on each row.")
         elif self.pacing:
             bases = {p["basis"] for p in self.pacing}
             when = self.a.as_of or "the date in each row"
@@ -951,6 +1151,15 @@ class Audit:
             if re.search(r"\s", u):
                 bad("Space in URL", "Replace spaces with %20 or a hyphen.")
                 u = re.sub(r"\s", "%20", u)
+            scheme = ""
+            try:
+                scheme = (urlsplit(raw).scheme or "").lower()
+            except ValueError:
+                scheme = ""
+            if scheme and scheme not in ("http", "https"):
+                bad("Non-http URL",
+                    f"'{scheme}:' is not a web address. Use an https:// landing page, not {scheme}:.")
+                continue
             if not re.match(r"https?://", u, re.I):
                 bad("URL has no https://", "Add https:// to the front.", "Medium")
                 u = "https://" + u
@@ -985,6 +1194,10 @@ class Audit:
                     for g in glued[1:]:
                         gk, _, gv = g.partition("=")
                         q[gk.lower()] = gv
+                if k != k.lower() and k.lower().startswith("utm_"):
+                    bad("UTM parameter casing",
+                        f"GA4 treats '{k}' and '{k.lower()}' as different parameters. Use lowercase names.",
+                        "Medium")
                 seen[k.lower()] += 1
                 q[k.lower()] = v
             for k, n in seen.items():
@@ -1075,8 +1288,10 @@ class Audit:
                 self.skip(f"{label(f)}: needs {what}.")
         if has("gross") and has("net") and not has("commission", "markup", "fee_pct"):
             self.skip("Gross to net: no commission, markup or fee % column.")
-        if has("spend") and has("budget") and not (has("start") and has("end")):
+        if has("spend") and has("budget", "net", "gross") and not (has("start") and has("end")):
             self.skip("Pacing: needs flight start and end dates.")
+        if has("spend") and has("start") and has("end") and not has("budget", "net", "gross"):
+            self.skip("Pacing: needs a Budget column, or Net Cost / Gross Cost if Budget is absent.")
         if has("roi") and not has("fees", "total_cost", "cogs"):
             self.skip("ROI was checked on media cost only. No fee, total cost or COGS column.")
 
@@ -1139,16 +1354,24 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
     notes = []
+    file_warnings = []
     try:
         if a.file.lower().endswith((".xlsx", ".xlsm")):
             tabs = read_excel(a.file, a.sheet, notes)
         else:
-            tabs = [("", read_text(a.file), {})]
+            rows, file_warnings = read_text(a.file)
+            tabs = [("", rows, {})]
     except OSError as e:
-        sys.exit(f"Can't open {a.file}: {e.strerror}")
+        sys.exit(f"Can't open {a.file}: {e.strerror or e}")
+    except (zipfile.BadZipFile, csv.Error) as e:
+        sys.exit(f"Can't read {a.file}: the file is damaged or not a valid spreadsheet ({e}).")
+    except Exception as e:
+        if a.file.lower().endswith((".xlsx", ".xlsm")):
+            sys.exit(f"Can't read {a.file}: the Excel file is damaged or not a real workbook.")
+        raise
     results = []
     for title, rows, meta in tabs:
-        audit = Audit(a, title)
+        audit = Audit(a, title, file_warnings)
         if not audit.load(rows, meta):
             notes.append(f"{'Tab ' + repr(title) if title else 'File'}: no table with at least three known "
                          "columns. Use --map to name them.")
