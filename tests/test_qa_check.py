@@ -447,6 +447,29 @@ class V11EdgeCases(unittest.TestCase):
         self.assertTrue("utm" in blob and ("upper" in blob or "casing" in blob or "case" in blob or "utm_source" in blob),
                         checks)
 
+    def test_zero_cost_roi_and_zero_reach_frequency(self):
+        roi = run("Campaign,Spend,Revenue,ROI\nA,0,100,50%\n")
+        self.assertTrue(found(roi, "ROI") or found(roi, "zero"), roi["findings"])
+        freq = run("Campaign,Impressions,Reach,Frequency\nA,1000,0,2\n")
+        self.assertTrue(found(freq, "Frequency") or found(freq, "zero") or found(freq, "Reach"),
+                        freq["findings"])
+
+    def test_tech_fee_dollars_checked_when_gross_present(self):
+        csv = "Placement,Net,Gross,Tech Fee %,Tech Fees\nA,100000,110000,10%,5000\n"
+        res = run(csv)
+        self.assertTrue(found(res, "Fee") or found(res, "fee"), res["findings"])
+
+    def test_blank_date_cells_list_skipped_pacing(self):
+        csv = "Campaign,Start Date,End Date,Budget,Spend\nA,,,3000,1000\n"
+        res = run(csv, "--as-of", "2026-04-10")
+        self.assertEqual(res["pacing"], [])
+        self.assertTrue(any("pacing" in s.lower() for s in res["not_checked"]), res["not_checked"])
+
+    def test_overflow_number_is_flagged(self):
+        res = run("Campaign,Spend,Impressions,CPM\nA,1e309,10000,10\n")
+        blob = " ".join(f["check"] + f["reported"] for f in res["findings"]).lower()
+        self.assertTrue("unreadable" in blob or "inf" in blob, res["findings"])
+
     def test_non_http_url_warning(self):
         good = "https://x.example/p?utm_source=facebook&utm_medium=paid_social&utm_campaign=q1"
         csv = f'Placement,Platform,Budget,URL\nA,Meta,1,{good}\nB,Meta,1,javascript:alert(1)\n'

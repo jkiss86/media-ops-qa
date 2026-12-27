@@ -164,6 +164,14 @@ def nonfinite_token(raw):
         if "nan" in low:
             return "NaN"
         return "-inf" if low.startswith("-") else "inf"
+    t = re.sub(r"[$\u20ac\u00a3\u00a5%(),\s]|USD|EUR|GBP|CAD|AUD", "", s)
+    if re.fullmatch(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?", t):
+        try:
+            v = float(t)
+        except ValueError:
+            return None
+        if math.isinf(v):
+            return "-inf" if v < 0 else "inf"
     return None
 
 
@@ -196,6 +204,8 @@ def parse_num(raw, excel_pct=False):
     if not re.fullmatch(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?", t):
         return None
     v = float(t) * mult
+    if not math.isfinite(v):
+        return None
     n = Num(-v if neg else v)
     n.pct = pct
     n.decimals = len(t.split(".")[1]) if "." in t and "e" not in t.lower() else 0
@@ -716,7 +726,12 @@ class Audit:
                  lambda v: "Confirm attribution",
                  "Normal if view-through or multiple conversions per click are counted. "
                  "Wrong if this is click-only.", "Low")
-        if g("frequency") is not None and g("reach"):
+        if g("frequency") is not None and g("reach") == 0:
+            self.checks["funnel"] += 1
+            self.add("High", r["_id"], "Frequency with zero reach", show("frequency", g("frequency")),
+                     "Can't divide by 0 reach",
+                     "Reach is 0, so a reported frequency can't be right.")
+        elif g("frequency") is not None and g("reach"):
             self.checks["funnel"] += 1
             if g("frequency") < 1:
                 self.add("High", r["_id"], "Frequency below 1", show("frequency", g("frequency")), "1.00 or higher",
@@ -754,7 +769,7 @@ class Audit:
                              "The fee % doesn't get from net to gross either way.", gross - on_net)
         p, fees = r.get("fee_pct"), r.get("fees")
         fee_base = net if net is not None else r.get("spend") if r.get("spend") is not None else r.get("budget")
-        if p is not None and fees is not None and fee_base is not None and p < 100 and gross is None:
+        if p is not None and fees is not None and fee_base is not None and p < 100:
             self.checks["fees"] += 1
             exp = fee_base * (p / 100)
             if not self.close("fees", fees, exp):
@@ -778,6 +793,16 @@ class Audit:
             self.add("High", r["_id"], "ROAS with zero cost", show("roas", r["roas"]),
                      "Can't divide by $0.00",
                      f"{label(f)} is $0.00, so a reported ROAS of {show('roas', r['roas'])} can't be right.")
+        if r.get("roi") is not None:
+            media = r.get("spend") if r.get("spend") is not None else c
+            extra = (r.get("fees") or 0) + (r.get("cogs") or 0)
+            total = (r["total_cost"] + (r.get("cogs") or 0) if r.get("total_cost") is not None
+                     else (media or 0) + extra)
+            if total == 0:
+                self.checks["math"] += 1
+                self.add("High", r["_id"], "ROI with zero cost", show("roi", r["roi"]),
+                         "Can't divide by $0.00",
+                         "Total cost is $0.00, so a reported ROI can't be right.")
         if rev is not None and c:
             self.compare(r, "roas", rev / c, f"revenue / {label(f).lower()}")
             roi = r.get("roi")
@@ -785,12 +810,6 @@ class Audit:
                 media = r.get("spend") if r.get("spend") is not None else c
                 extra = (r.get("fees") or 0) + (r.get("cogs") or 0)
                 total = r["total_cost"] + (r.get("cogs") or 0) if r.get("total_cost") is not None else media + extra
-                if not total:
-                    self.checks["math"] += 1
-                    self.add("High", r["_id"], "ROI with zero cost", show("roi", roi),
-                             "Can't divide by $0.00",
-                             "Total cost is $0.00, so a reported ROI can't be checked.")
-                    return
                 exp = (rev - total) / total * 100
                 self.checks["math"] += 1
                 if not self.close("roi", roi, exp):
@@ -1091,6 +1110,9 @@ class Audit:
             self.add(sev, r["_id"], f"Pacing ({basis})", f"{index:.0%}", "100%", fix, projected - budget)
         if missing:
             self.skip("Pacing: no as-of date. Give the last day of spend in the data (--as-of).")
+        elif not self.pacing and not any(f["check"].startswith("Pacing") or f["check"] == "Spend before launch"
+                                         for f in self.findings):
+            self.skip("Pacing: needs spend, a budget, and flight start and end dates on each row.")
         elif self.pacing:
             bases = {p["basis"] for p in self.pacing}
             when = self.a.as_of or "the date in each row"

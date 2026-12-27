@@ -19,6 +19,7 @@ It reads `.xlsx`, `.xlsm`, `.csv`, `.tsv`, `.txt` and markdown tables. It only r
 
 - **Pasted data:** save it to a temp file exactly as given, then run the script. Don't tidy the numbers first, or you may erase the error.
 - **Pacing budget:** if there is no Budget column, the script uses Net Cost, then Gross Cost. If pacing is skipped (no as-of date, no dates, or no budget), the report lists it under **Not checked**.
+- **Totals:** money totals may be off by $1, and count totals by 1 (impression, click, conversion), and still pass.
 - **Screenshots or PDFs:** transcribe to CSV, run it, and say the numbers were read from an image. Recheck the source image for each flagged cell.
 - **`--as-of`:** the last day of spend included in the data. It is often yesterday, not today. One day can move pacing by 10 points early in a flight. Look for it in the file name, header or message. If it isn't there, run everything else and ask for it at the end. Don't guess.
 - **`--click-only`:** use it if conversions are click-through only.
